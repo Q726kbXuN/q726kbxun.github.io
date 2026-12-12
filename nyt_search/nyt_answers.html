@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>NY Times Answer Lookup</title>
+<link rel="icon" type="image/png" sizes="16x16" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAABmJLR0QA/wD/AP+gvaeTAAABd0lEQVQ4y62Tz0pbURCHv3NyormXqIm1WGyyK/oEBv8ssskjlBYhdFN9kbyGbkK76qa0S0UFUZcREd/ggAtpyc1tDiHhnummtKb3JrrwB7M5M/PxG2aO6na70ul0qFQqiAj/y1rL/v4BIPgkIVUxGo2k1WqJ1lrCMEzF+npNzk8P5eLiUn7EfXHOjYUxxqCUwnuPcy7lQKmEwTChFGiMmSUo5Mbyhkc0HCbUNrcpFosopVJ5zROklMpsfjJgmp4HMMkegPd+at5Uq1Xq9Trfv31lMBSWl5d4WO6cw1pLPp/PBlhrKS3Ms7b6hrv7iI2tLWZy/xBRFBGG4USABtBas/RyherrFWL3C/DcXN9mDcRV5zoNMPkZFl8sEgYFfvb7gOfk+CzdL57jo6Mph6Tgy+dPvCrNEblBpmWZtkYReNf8wMfdPeYK2TP7JJnsoFwus/CH+37nbcZJ5thpNsef2u229Ho9Go1G5neO45ggCDDG/D3rh3W/AeKYlnvZbYpFAAAAAElFTkSuQmCC"/>
+<link rel="stylesheet" href="nyt_lookup.css">
+<script src="nyt_lookup.js"></script>
+<script>
+const SETTINGS_KEY = "nyt_answers_settings";
+const SETTING_IDS = ["sort_alpha", "sort_freq", "sort_score", "sort_len", "len_any", "len_only", "len_value", "clues_date", "clues_dow", "pre_shortz"];
+const MAX_FINDS = 5000;
+const LETTER_SCORES = {
+    A: 1, B: 3, C: 3, D: 2, E: 1, F: 4, G: 2, H: 4, I: 1, J: 8, K: 5, L: 1, M: 3,
+    N: 1, O: 1, P: 3, Q: 10, R: 1, S: 1, T: 1, U: 1, V: 4, W: 4, X: 8, Y: 4, Z: 10,
+};
+
+let searchToken = 0;
+let currentFinds = [];
+let selectedAnswer = null;
+
+function wordScore(word) {
+    let ret = 0;
+    for (const ch of word) {
+        ret += LETTER_SCORES[ch] || 0;
+    }
+    return ret;
+}
+
+/* Turn what the user typed into an uppercase pattern: letters and digits are
+   kept, "?" or "." match any one character, "*" matches any run of characters,
+   and spaces and other punctuation are dropped so phrases work */
+function cleanPattern(val) {
+    return val.toUpperCase().replace(/\./g, "?").replace(/[^A-Z0-9?*&$]/g, "");
+}
+
+function readOptions() {
+    let onlyLen = null;
+    if (getRadio("len") == "only") {
+        onlyLen = parseInt(document.getElementById("len_value").value);
+        if (isNaN(onlyLen)) {
+            onlyLen = null;
+        }
+    }
+    return {
+        sort: getRadio("sort"),
+        onlyLen: onlyLen,
+        sortDow: getRadio("clues") == "dow",
+        preShortz: document.getElementById("pre_shortz").checked,
+    };
+}
+
+function getCount(id, opts) {
+    return opts.preShortz ? answerData.counts[id] : answerData.countsShortz[id];
+}
+
+function findAnswers(pattern, opts) {
+    const answers = answerData.answers;
+    const ret = [];
+    if (!/[?*]/.test(pattern)) {
+        /* Not a pattern, just look for the answer itself */
+        let lo = 0, hi = answers.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (answers[mid] < pattern) { lo = mid + 1; } else { hi = mid; }
+        }
+        if (lo < answers.length && answers[lo] == pattern && getCount(lo, opts) > 0) {
+            ret.push(lo);
+        }
+        return ret;
+    }
+    const escaped = pattern.replace(/[$]/g, "\\$&").replace(/\?/g, ".").replace(/\*/g, ".*");
+    const re = new RegExp("^" + escaped + "$");
+    const minLen = pattern.replace(/\*/g, "").length;
+    const fixedLen = pattern.includes("*") ? null : pattern.length;
+    for (let i = 0; i < answers.length; i++) {
+        const ans = answers[i];
+        if (ans.length < minLen) { continue; }
+        if (fixedLen !== null && ans.length != fixedLen) { continue; }
+        if (opts.onlyLen !== null && ans.length != opts.onlyLen) { continue; }
+        if (re.test(ans) && getCount(i, opts) > 0) {
+            ret.push(i);
+        }
+    }
+    return ret;
+}
+
+function sortFinds(finds, opts) {
+    const answers = answerData.answers;
+    const alpha = (a, b) => (answers[a] < answers[b] ? -1 : (answers[a] > answers[b] ? 1 : 0));
+    if (opts.sort == "freq") {
+        finds.sort((a, b) => (getCount(b, opts) - getCount(a, opts)) || alpha(a, b));
+    } else if (opts.sort == "score") {
+        finds.sort((a, b) => (wordScore(answers[b]) - wordScore(answers[a])) || alpha(a, b));
+    } else if (opts.sort == "len") {
+        finds.sort((a, b) => (answers[b].length - answers[a].length) || alpha(a, b));
+    } else {
+        finds.sort(alpha);
+    }
+}
+
+async function runSearch(fromHash = false, selectFromHash = null) {
+    const query = document.getElementById("query").value;
+    const pattern = cleanPattern(query);
+    const opts = readOptions();
+    saveSettings(SETTINGS_KEY, SETTING_IDS);
+
+    const token = ++searchToken;
+    document.getElementById("summary").innerHTML = "";
+    document.getElementById("finds").innerHTML = "";
+    document.getElementById("finds_cell").className = "hidden";
+    document.getElementById("clues").innerHTML = "";
+    currentFinds = [];
+    selectedAnswer = null;
+    if (!fromHash) {
+        const params = new URLSearchParams();
+        if (pattern.length > 0) {
+            params.set("q", query.trim());
+        }
+        writeHash(params);
+    }
+    if (pattern.length == 0) {
+        setStatus("");
+        return;
+    }
+
+    try {
+        await Promise.all([loadMeta(), loadPuzzles(), loadAnswers()]);
+        if (token != searchToken) { return; }
+
+        const isPattern = /[?*]/.test(pattern);
+        const finds = findAnswers(pattern, opts);
+        sortFinds(finds, opts);
+        currentFinds = finds;
+        setStatus("");
+
+        if (finds.length == 0) {
+            document.getElementById("summary").innerHTML = `No results for <b>${escapeHtml(pattern)}</b>` +
+                (opts.preShortz ? "" : ' <span class="dim">(pre-Shortz puzzles are not included)</span>');
+            return;
+        }
+
+        if (isPattern) {
+            let total = 0;
+            for (const id of finds) {
+                total += getCount(id, opts);
+            }
+            document.getElementById("summary").innerHTML =
+                `${plural(finds.length, "answer")} match <b>${escapeHtml(pattern)}</b>` +
+                `<div class="sub">${plural(total, "clue")} in all` +
+                (finds.length > MAX_FINDS ? `, showing the first ${withCommas(MAX_FINDS)} answers` : "") + "</div>";
+            let html = "<table>";
+            for (const id of finds.slice(0, MAX_FINDS)) {
+                const ans = answerData.answers[id];
+                html += `<tr><td class="find" id="find_${id}" onclick="selectAnswer(${id});">${escapeHtml(ans)}</td>`;
+                html += `<td class="count">${withCommas(getCount(id, opts))}</td></tr>`;
+            }
+            html += "</table>";
+            document.getElementById("finds").innerHTML = html;
+            document.getElementById("finds_cell").className = "";
+        }
+
+        let toSelect = finds[0];
+        if (selectFromHash !== null) {
+            const idx = answerData.answers.indexOf(selectFromHash);
+            if (idx >= 0 && finds.includes(idx)) {
+                toSelect = idx;
+            }
+        }
+        await selectAnswer(toSelect, true);
+    } catch (e) {
+        setStatus(`Unable to search: ${e}`);
+        throw e;
+    }
+}
+
+async function selectAnswer(id, fromSearch = false) {
+    const opts = readOptions();
+    const token = ++searchToken;
+    const answer = answerData.answers[id];
+
+    if (selectedAnswer !== null) {
+        const old = document.getElementById("find_" + selectedAnswer);
+        if (old) { old.classList.remove("find-selected"); }
+    }
+    selectedAnswer = id;
+    const elem = document.getElementById("find_" + id);
+    if (elem) {
+        elem.classList.add("find-selected");
+        if (!fromSearch) {
+            elem.scrollIntoView({block: "nearest"});
+        }
+    }
+    if (!fromSearch) {
+        const params = readHash();
+        params.set("a", answer);
+        writeHash(params);
+    }
+
+    /* Pull in the clues from each segment that has this answer */
+    setStatus("Loading...");
+    const locs = answerData.locs[id];
+    const groupLists = await Promise.all(locs.map(([segIndex, localId]) => segments[segIndex].answerGroups(localId)));
+    if (token != searchToken) { return; }
+    setStatus("");
+
+    const rows = [];
+    locs.forEach(([segIndex, localId], i) => {
+        for (const group of groupLists[i]) {
+            for (let j = 1; j < group.length; j++) {
+                const info = segments[segIndex].decodeOcc(group[j]);
+                if (!opts.preShortz && !isShortzEra(info.puzzle)) {
+                    continue;
+                }
+                info.clue = group[0];
+                rows.push(info);
+            }
+        }
+    });
+    sortRows(rows, opts.sortDow);
+
+    let html = `<div class="summary">${plural(rows.length, "result")} for <span class="answer"><b>${escapeHtml(answer)}</b></span>`;
+    html += ` <span class="sub">(${answer.length} letters, score ${wordScore(answer)})</span>:</div>`;
+    html += '<table class="results"><tr><th>Date</th><th colspan="2">Grid</th><th>Clue</th><th>Author</th><th>Editor</th></tr>';
+    for (const row of rows) {
+        const puz = puzzles[row.puzzle];
+        html += "<tr>";
+        html += `<td class="date">${escapeHtml(puz.pretty)}</td>`;
+        html += `<td class="num">${row.num || ""}</td><td class="dir">${row.section}</td>`;
+        html += `<td><a class="clue" href="nyt_clues.html#q=${encodeURIComponent(row.clue)}&m=full">${escapeHtml(row.clue)}</a></td>`;
+        html += `<td class="author">${escapeHtml(puz.author)}</td>`;
+        html += `<td class="editor" title="${escapeHtml(puz.editor)}">${escapeHtml(puz.editorShort)}</td>`;
+        html += "</tr>";
+    }
+    html += "</table>";
+    document.getElementById("clues").innerHTML = html;
+}
+
+function applyHash() {
+    const params = readHash();
+    if (params.has("q")) {
+        document.getElementById("query").value = params.get("q");
+        runSearch(true, params.get("a"));
+    } else if (window.location.hash.length > 1 && !window.location.hash.includes("=")) {
+        /* Allow a simple nyt_answers.html#AXE */
+        document.getElementById("query").value = decodeURIComponent(window.location.hash.substring(1));
+        runSearch(true);
+    }
+}
+
+document.addEventListener("DOMContentLoaded", function () {
+    restoreSettings(SETTINGS_KEY, SETTING_IDS);
+    document.getElementById("query").addEventListener("keydown", e => {
+        if (e.key == "Enter") {
+            runSearch();
+        }
+    });
+    for (const elem of document.querySelectorAll(".options input")) {
+        elem.addEventListener(elem.type == "number" ? "input" : "change", () => {
+            if (elem.id == "len_value") {
+                setRadio("len", "only");
+            }
+            if (cleanPattern(document.getElementById("query").value).length > 0) {
+                const keep = selectedAnswer === null ? null : answerData.answers[selectedAnswer];
+                runSearch(true, keep);
+            } else {
+                saveSettings(SETTINGS_KEY, SETTING_IDS);
+            }
+        });
+    }
+    window.addEventListener("popstate", applyHash);
+    document.getElementById("query").focus();
+
+    showStats().catch(e => setStatus(`Unable to load data: ${e}`));
+    Promise.all([loadPuzzles(), loadAnswers()]).catch(e => setStatus(`Unable to load data: ${e}`));
+    applyHash();
+});
+</script>
+</head>
+<body>
+    <div class="archive-nav"><a href="nyt_clues.html">Clues</a> / <b>Answers</b></div>
+    <div class="prompt">Enter a word, pattern, or phrase:</div>
+    <div>
+        <input type="text" id="query" autocomplete="off" spellcheck="false">
+        <button onclick="runSearch();">Search</button>
+        <span class="help">Use ? for any letter, * for any number of letters, like A?E or *AXE*</span>
+    </div>
+    <table class="options">
+        <tr>
+            <td class="label">Sort finds:</td>
+            <td>
+                <label><input type="radio" name="sort" id="sort_alpha" value="alpha" checked>alphabetically</label>
+                <label><input type="radio" name="sort" id="sort_freq" value="freq">by frequency</label>
+                <label><input type="radio" name="sort" id="sort_score" value="score">by score</label>
+                <label><input type="radio" name="sort" id="sort_len" value="len">by length</label>
+            </td>
+        </tr>
+        <tr>
+            <td class="label">Answer length:</td>
+            <td>
+                <label><input type="radio" name="len" id="len_any" value="any" checked>any length</label>
+                <label><input type="radio" name="len" id="len_only" value="only">only length:</label>
+                <input type="number" id="len_value" min="1" max="50" value="5">
+            </td>
+        </tr>
+        <tr>
+            <td class="label">Clues:</td>
+            <td>
+                <label><input type="radio" name="clues" id="clues_date" value="date" checked>by date</label>
+                <label><input type="radio" name="clues" id="clues_dow" value="dow">by day of week</label>
+                <label><input type="checkbox" id="pre_shortz">Include pre-Shortz puzzles</label>
+            </td>
+        </tr>
+    </table>
+    <div class="summary" id="summary"></div>
+    <div id="status"></div>
+    <table>
+        <tr>
+            <td id="finds_cell" class="hidden" valign="top"><div class="finds" id="finds"></div></td>
+            <td valign="top"><div id="clues"></div></td>
+        </tr>
+    </table>
+    <br>
+    <div><span class="stats" id="stats">Loading...</span></div>
+</body>
+</html>

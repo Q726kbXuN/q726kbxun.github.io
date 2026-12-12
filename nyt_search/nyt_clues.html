@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>NY Times Clue Lookup</title>
+<link rel="stylesheet" href="nyt_lookup.css">
+<link rel="icon" type="image/png" sizes="16x16" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAABmJLR0QA/wD/AP+gvaeTAAABd0lEQVQ4y62Tz0pbURCHv3NyormXqIm1WGyyK/oEBv8ssskjlBYhdFN9kbyGbkK76qa0S0UFUZcREd/ggAtpyc1tDiHhnummtKb3JrrwB7M5M/PxG2aO6na70ul0qFQqiAj/y1rL/v4BIPgkIVUxGo2k1WqJ1lrCMEzF+npNzk8P5eLiUn7EfXHOjYUxxqCUwnuPcy7lQKmEwTChFGiMmSUo5Mbyhkc0HCbUNrcpFosopVJ5zROklMpsfjJgmp4HMMkegPd+at5Uq1Xq9Trfv31lMBSWl5d4WO6cw1pLPp/PBlhrKS3Ms7b6hrv7iI2tLWZy/xBRFBGG4USABtBas/RyherrFWL3C/DcXN9mDcRV5zoNMPkZFl8sEgYFfvb7gOfk+CzdL57jo6Mph6Tgy+dPvCrNEblBpmWZtkYReNf8wMfdPeYK2TP7JJnsoFwus/CH+37nbcZJ5thpNsef2u229Ho9Go1G5neO45ggCDDG/D3rh3W/AeKYlnvZbYpFAAAAAElFTkSuQmCC"/>
+<script src="nyt_lookup.js"></script>
+<script>
+const SETTINGS_KEY = "nyt_clues_settings";
+const SETTING_IDS = ["case_match", "case_ignore", "case_fold", "scope_any", "scope_word", "scope_full", "sort_dow", "pre_shortz"];
+const PAGE_SIZE = 1000;
+
+let clueText = null;         // Every distinct clue in each segment, the index is the clue id
+let clueStarts = null;       // First clue id of each segment
+const normCache = {};        // Normalized copies of clueText, by case mode
+let searchToken = 0;
+let lastRows = null;
+let shownRows = 0;
+
+async function loadClueText() {
+    if (clueText === null) {
+        await loadMeta();
+        const jobs = [];
+        for (const seg of segments) {
+            seg.info.textStarts.forEach((start, i) => jobs.push([seg, i]));
+        }
+        let done = 0;
+        setStatus(`Loading clue data (0 of ${jobs.length})...`);
+        const parts = await Promise.all(jobs.map(async ([seg, i]) => {
+            const text = await seg.part("text", i);
+            done++;
+            setStatus(`Loading clue data (${done} of ${jobs.length})...`);
+            return splitLines(text);
+        }));
+        /* Global clue ids run through each segment in turn */
+        let start = 0;
+        jobs.forEach(([seg, i], jobIndex) => {
+            if (i == 0) {
+                seg.clueStart = start;
+            }
+            start += parts[jobIndex].length;
+        });
+        clueStarts = segments.map(seg => seg.clueStart === undefined ? start : seg.clueStart);
+        clueText = [].concat(...parts);
+    }
+    return clueText;
+}
+
+/* Which segment, and which clue within it, a global clue id refers to */
+function clueSegment(clueId) {
+    let lo = 0, hi = clueStarts.length - 1;
+    while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (clueStarts[mid] <= clueId) { lo = mid; } else { hi = mid - 1; }
+    }
+    return [segments[lo], clueId - clueStarts[lo]];
+}
+
+/* Case and diacritic folding, applied to both the clues and the search */
+function foldText(val) {
+    if (/[^\x00-\x7f]/.test(val)) {
+        val = val.normalize("NFD").replace(/\p{M}/gu, "")
+            .replace(/[‘’ʼ]/g, "'")
+            .replace(/[“”]/g, '"')
+            .replace(/[–—]/g, "-")
+            .replace(/…/g, "...")
+            .replace(/ /g, " ");
+    }
+    return val.toLowerCase();
+}
+
+function normalizer(caseMode) {
+    if (caseMode == "match") {
+        return x => x;
+    } else if (caseMode == "ignore") {
+        return x => x.toLowerCase();
+    } else {
+        return foldText;
+    }
+}
+
+function getNormalized(caseMode) {
+    if (caseMode == "match") {
+        return clueText;
+    }
+    if (!(caseMode in normCache)) {
+        normCache[caseMode] = clueText.map(normalizer(caseMode));
+    }
+    return normCache[caseMode];
+}
+
+/* Old clues tend to end with a period, ignore that when matching a complete clue */
+function stripPeriod(val) {
+    val = val.trim();
+    if (val.endsWith(".") && !val.endsWith("..")) {
+        val = val.substring(0, val.length - 1).trimEnd();
+    }
+    return val;
+}
+
+function findClues(query, caseMode, scope) {
+    const norm = normalizer(caseMode);
+    const texts = getNormalized(caseMode);
+    let q = norm(query.trim());
+    const ret = [];
+    if (scope == "full") {
+        q = stripPeriod(q);
+        for (let i = 0; i < texts.length; i++) {
+            if (texts[i].length >= q.length && texts[i].startsWith(q) && stripPeriod(texts[i]) == q) {
+                ret.push(i);
+            }
+        }
+    } else if (scope == "word") {
+        const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp("(?<![\\p{L}\\p{N}])" + escaped + "(?![\\p{L}\\p{N}])", "u");
+        for (let i = 0; i < texts.length; i++) {
+            if (texts[i].includes(q) && re.test(texts[i])) {
+                ret.push(i);
+            }
+        }
+    } else {
+        for (let i = 0; i < texts.length; i++) {
+            if (texts[i].includes(q)) {
+                ret.push(i);
+            }
+        }
+    }
+    return ret;
+}
+
+/* Returns a function that gives the segment and the list of
+   [answer_id, code, answer_id, code, ...] for a clue */
+async function loadOccurrences(clueIds) {
+    const needed = new Map();
+    for (const clueId of clueIds) {
+        const [seg, local] = clueSegment(clueId);
+        const chunk = Math.floor(local / seg.info.occPerChunk);
+        needed.set(seg.info.id + "/" + chunk, [seg, chunk]);
+    }
+    let done = 0;
+    const total = needed.size;
+    if (total > 1) {
+        setStatus(`Loading results (0 of ${total})...`);
+    }
+    await Promise.all([...needed.values()].map(async ([seg, chunk]) => {
+        await seg.loadAnswers();
+        if (seg.occ === undefined) {
+            seg.occ = {};
+        }
+        seg.occ[chunk] = await seg.part("occ", chunk);
+        done++;
+        if (total > 1) {
+            setStatus(`Loading results (${done} of ${total})...`);
+        }
+    }));
+    return clueId => {
+        const [seg, local] = clueSegment(clueId);
+        const per = seg.info.occPerChunk;
+        return [seg, seg.occ[Math.floor(local / per)][local % per]];
+    };
+}
+
+function readOptions() {
+    return {
+        caseMode: getRadio("case"),
+        scope: getRadio("scope"),
+        sortDow: document.getElementById("sort_dow").checked,
+        preShortz: document.getElementById("pre_shortz").checked,
+    };
+}
+
+async function runSearch(fromHash = false) {
+    const query = document.getElementById("query").value;
+    const opts = readOptions();
+    saveSettings(SETTINGS_KEY, SETTING_IDS);
+    if (!fromHash) {
+        const params = new URLSearchParams();
+        if (query.trim().length > 0) {
+            params.set("q", query);
+            params.set("m", opts.scope);
+        }
+        writeHash(params);
+    }
+
+    const token = ++searchToken;
+    document.getElementById("results").innerHTML = "";
+    document.getElementById("summary").innerHTML = "";
+    lastRows = null;
+    if (query.trim().length == 0) {
+        setStatus("");
+        return;
+    }
+
+    try {
+        await Promise.all([loadClueText(), loadPuzzles()]);
+        if (token != searchToken) { return; }
+        setStatus("Searching...");
+        /* Let the status message paint before the scan */
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (token != searchToken) { return; }
+
+        const clueIds = findClues(query, opts.caseMode, opts.scope);
+        const lookup = await loadOccurrences(clueIds);
+        if (token != searchToken) { return; }
+
+        const rows = [];
+        const usedClues = new Set();
+        const usedAnswers = new Set();
+        let skipped = 0;
+        for (const clueId of clueIds) {
+            const [seg, occ] = lookup(clueId);
+            for (let i = 0; i < occ.length; i += 2) {
+                const info = seg.decodeOcc(occ[i + 1]);
+                if (!opts.preShortz && !isShortzEra(info.puzzle)) {
+                    skipped++;
+                    continue;
+                }
+                info.clue = clueId;
+                info.answer = seg.answerList[occ[i]];
+                rows.push(info);
+                usedClues.add(clueText[clueId]);
+                usedAnswers.add(info.answer);
+            }
+        }
+        sortRows(rows, opts.sortDow);
+
+        let summary = `Showing ${plural(rows.length, "result")} for <b>${escapeHtml(query.trim())}</b>`;
+        summary += `<div class="sub">${plural(usedClues.size, "distinct clue")} with ${plural(usedAnswers.size, "distinct answer")}`;
+        if (skipped > 0) {
+            summary += `, ${plural(skipped, "more result")} in pre-Shortz puzzles`;
+        }
+        summary += "</div>";
+        document.getElementById("summary").innerHTML = summary;
+        setStatus("");
+
+        lastRows = rows;
+        shownRows = 0;
+        showMore();
+    } catch (e) {
+        setStatus(`Unable to search: ${e}`);
+        throw e;
+    }
+}
+
+function showMore() {
+    const rows = lastRows;
+    if (rows === null || rows.length == 0) {
+        return;
+    }
+    const end = Math.min(rows.length, shownRows + PAGE_SIZE);
+    let html = "";
+    for (let i = shownRows; i < end; i++) {
+        const row = rows[i];
+        const puz = puzzles[row.puzzle];
+        const answer = row.answer;
+        html += "<tr>";
+        html += `<td class="date" title="${escapeHtml(puz.author + (puz.author ? ", " : "") + "edited by " + puz.editor)}">${escapeHtml(puz.pretty)}</td>`;
+        html += `<td class="num">${row.num || ""}</td><td class="dir">${row.section}</td>`;
+        html += `<td>${escapeHtml(clueText[row.clue])}</td>`;
+        html += `<td class="answer"><a href="nyt_answers.html#q=${encodeURIComponent(answer)}">${escapeHtml(answer)}</a></td>`;
+        html += "</tr>";
+    }
+
+    let table = document.getElementById("result_table");
+    if (shownRows == 0 || table === null) {
+        document.getElementById("results").innerHTML =
+            '<table class="results" id="result_table"><tr><th>Date</th><th colspan="2">Grid</th><th>Clue</th><th>Answer</th></tr></table>' +
+            '<div class="more" id="more"></div>';
+        table = document.getElementById("result_table");
+    }
+    table.insertAdjacentHTML("beforeend", html);
+    shownRows = end;
+
+    const more = document.getElementById("more");
+    if (shownRows < rows.length) {
+        const next = Math.min(PAGE_SIZE, rows.length - shownRows);
+        more.innerHTML = `<span class="dim">Showing ${withCommas(shownRows)} of ${withCommas(rows.length)}.</span> ` +
+            `<a href="javascript:showMore()">Show ${withCommas(next)} more</a> / ` +
+            `<a href="javascript:showAll()">Show all</a>`;
+    } else {
+        more.innerHTML = "";
+    }
+}
+
+function showAll() {
+    while (lastRows !== null && shownRows < lastRows.length) {
+        showMore();
+    }
+}
+
+function applyHash() {
+    const params = readHash();
+    if (params.has("q")) {
+        document.getElementById("query").value = params.get("q");
+        if (params.has("m")) {
+            setRadio("scope", params.get("m"));
+        }
+        runSearch(true);
+    }
+}
+
+document.addEventListener("DOMContentLoaded", function () {
+    restoreSettings(SETTINGS_KEY, SETTING_IDS);
+    document.getElementById("query").addEventListener("keydown", e => {
+        if (e.key == "Enter") {
+            runSearch();
+        }
+    });
+    for (const elem of document.querySelectorAll(".options input")) {
+        elem.addEventListener("change", () => {
+            if (document.getElementById("query").value.trim().length > 0) {
+                runSearch();
+            } else {
+                saveSettings(SETTINGS_KEY, SETTING_IDS);
+            }
+        });
+    }
+    window.addEventListener("popstate", applyHash);
+    document.getElementById("query").focus();
+
+    showStats().catch(e => setStatus(`Unable to load data: ${e}`));
+    if (readHash().has("q")) {
+        applyHash();
+    } else {
+        /* Start pulling down the clue data so the first search is quick */
+        loadClueText().then(() => setStatus("")).catch(e => setStatus(`Unable to load data: ${e}`));
+    }
+});
+</script>
+</head>
+<body>
+    <div class="archive-nav"><b>Clues</b> / <a href="nyt_answers.html">Answers</a></div>
+    <div class="prompt">Enter a word or phrase</div>
+    <div>
+        <input type="text" id="query" autocomplete="off" spellcheck="false">
+        <button onclick="runSearch();">Search</button>
+    </div>
+    <table class="options">
+        <tr>
+            <td class="label">Case:</td>
+            <td>
+                <label><input type="radio" name="case" id="case_match" value="match">Match upper and lower case</label>
+                <label><input type="radio" name="case" id="case_ignore" value="ignore" checked>Ignore case</label>
+                <label><input type="radio" name="case" id="case_fold" value="fold">Ignore case and diacritics</label>
+            </td>
+        </tr>
+        <tr>
+            <td class="label">Match:</td>
+            <td>
+                <label><input type="radio" name="scope" id="scope_any" value="any" checked>Anywhere in clue</label>
+                <label><input type="radio" name="scope" id="scope_word" value="word">Match as word (not part of longer word)</label>
+                <label><input type="radio" name="scope" id="scope_full" value="full">Match complete clue</label>
+            </td>
+        </tr>
+        <tr>
+            <td class="label">Show:</td>
+            <td>
+                <label><input type="checkbox" id="sort_dow">Sort clues by day of week</label>
+                <label><input type="checkbox" id="pre_shortz">Include pre-Shortz puzzles</label>
+            </td>
+        </tr>
+    </table>
+    <div class="summary" id="summary"></div>
+    <div id="status"></div>
+    <div id="results"></div>
+    <br>
+    <div><span class="stats" id="stats">Loading...</span></div>
+</body>
+</html>
